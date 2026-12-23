@@ -7,113 +7,177 @@ import multer from "multer";
 import { z } from "zod";
 
 // server/auth.ts
-import crypto from "crypto";
+import crypto2 from "crypto";
+
+// server/store.ts
 import fs from "fs";
 import path from "path";
-var GOOGLE_CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
-var cachedCerts = null;
-var cachedProjectId = null;
-function getFirebaseProjectId() {
-  if (cachedProjectId) return cachedProjectId;
-  if (process.env.FIREBASE_PROJECT_ID) {
-    cachedProjectId = process.env.FIREBASE_PROJECT_ID;
-    return cachedProjectId;
-  }
-  const configPath = path.resolve(process.cwd(), "firebase-applet-config.json");
-  if (fs.existsSync(configPath)) {
-    const raw = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-    if (raw?.projectId) {
-      cachedProjectId = String(raw.projectId);
-      return cachedProjectId;
-    }
-  }
-  throw new Error("Firebase project ID not found in firebase-applet-config.json or FIREBASE_PROJECT_ID");
+import crypto from "crypto";
+var DATA_DIR = path.resolve(process.cwd(), "data");
+var STORE_FILE = path.join(DATA_DIR, "legalease-store.json");
+function emptyStore() {
+  return {
+    users: {},
+    agreements: {},
+    pages: {},
+    analyses: {},
+    conversations: {},
+    messages: {},
+    deadlines: {},
+    feedback: {}
+  };
 }
-async function getPublicCerts() {
-  const now = Date.now();
-  if (cachedCerts && cachedCerts.expiresAt > now) {
-    return cachedCerts.certs;
+var memoryStore = null;
+function loadStore() {
+  if (memoryStore) return memoryStore;
+  try {
+    if (fs.existsSync(STORE_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(STORE_FILE, "utf-8"));
+      memoryStore = {
+        users: raw.users ?? {},
+        agreements: raw.agreements ?? {},
+        pages: raw.pages ?? {},
+        analyses: raw.analyses ?? {},
+        conversations: raw.conversations ?? {},
+        messages: raw.messages ?? {},
+        deadlines: raw.deadlines ?? {},
+        feedback: raw.feedback ?? {}
+      };
+      return memoryStore;
+    }
+  } catch (err) {
+    console.warn("[Store] Failed reading store file, starting fresh:", err);
   }
-  const res = await fetch(GOOGLE_CERTS_URL);
-  if (!res.ok) {
-    throw new Error(`Failed to fetch Google public certificates (${res.status})`);
+  memoryStore = emptyStore();
+  return memoryStore;
+}
+function getStore() {
+  return loadStore();
+}
+function saveStore() {
+  const store = loadStore();
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const tmpFile = `${STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), { mode: 384 });
+    fs.renameSync(tmpFile, STORE_FILE);
+  } catch (err) {
+    console.error("[Store] Failed persisting store:", err);
   }
-  const certs = await res.json();
-  const cacheControl = res.headers.get("cache-control") || "";
-  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
-  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1e3 : 3600 * 1e3;
-  cachedCerts = { certs, expiresAt: now + ttlMs };
-  return certs;
+}
+function makeId(prefix) {
+  return `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(6).toString("hex")}`;
+}
+function normalizeMobile(input) {
+  const compact = String(input || "").replace(/[\s\-()]/g, "");
+  if (/^[6-9]\d{9}$/.test(compact)) return `+91${compact}`;
+  if (/^91[6-9]\d{9}$/.test(compact)) return `+${compact}`;
+  if (/^\+91[6-9]\d{9}$/.test(compact)) return compact;
+  return null;
+}
+function isAdminMobile(mobileNumber) {
+  const configured = process.env.ADMIN_MOBILE ? normalizeMobile(process.env.ADMIN_MOBILE) : null;
+  if (!configured) return false;
+  return mobileNumber === configured;
+}
+function toPublicUser(user) {
+  return {
+    uid: user.uid,
+    fullName: user.fullName,
+    mobileNumber: user.mobileNumber,
+    email: user.email || "",
+    preferredLanguage: user.preferredLanguage,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt
+  };
+}
+
+// server/auth.ts
+var SESSION_SECRET = process.env.SESSION_SECRET || crypto2.randomBytes(32).toString("hex");
+var TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7;
+function hashPin(pin) {
+  const salt = crypto2.randomBytes(16).toString("hex");
+  const derived = crypto2.scryptSync(pin, salt, 64).toString("hex");
+  return { salt, hash: derived };
+}
+function verifyPin(pin, salt, storedHash) {
+  const derived = crypto2.scryptSync(pin, salt, 64);
+  const expected = Buffer.from(storedHash, "hex");
+  if (derived.length !== expected.length) return false;
+  return crypto2.timingSafeEqual(derived, expected);
+}
+function base64UrlEncode(input) {
+  return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 function base64UrlDecode(segment) {
   const padded = segment.replace(/-/g, "+").replace(/_/g, "/");
   const padLen = (4 - padded.length % 4) % 4;
   return Buffer.from(padded + "=".repeat(padLen), "base64");
 }
-async function verifyFirebaseIdToken(token) {
+function signSessionToken(user) {
+  const nowSec = Math.floor(Date.now() / 1e3);
+  const payload = {
+    uid: user.uid,
+    mobileNumber: user.mobileNumber,
+    fullName: user.fullName,
+    isAdmin: isAdminMobile(user.mobileNumber),
+    iat: nowSec,
+    exp: nowSec + TOKEN_TTL_SECONDS
+  };
+  const headerB64 = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payloadB64 = base64UrlEncode(JSON.stringify(payload));
+  const signature = crypto2.createHmac("sha256", SESSION_SECRET).update(`${headerB64}.${payloadB64}`).digest();
+  return `${headerB64}.${payloadB64}.${base64UrlEncode(signature)}`;
+}
+function verifySessionToken(token) {
   const parts = token.split(".");
   if (parts.length !== 3) {
-    throw new Error("Malformed authentication token");
+    throw new Error("Malformed session token");
   }
-  const [headerB64, payloadB64, signatureB64] = parts;
-  const header = JSON.parse(base64UrlDecode(headerB64).toString("utf-8"));
+  const [headerB64, payloadB64, sigB64] = parts;
+  const expectedSig = crypto2.createHmac("sha256", SESSION_SECRET).update(`${headerB64}.${payloadB64}`).digest();
+  const actualSig = base64UrlDecode(sigB64);
+  if (expectedSig.length !== actualSig.length || !crypto2.timingSafeEqual(expectedSig, actualSig)) {
+    throw new Error("Invalid session signature");
+  }
   const payload = JSON.parse(base64UrlDecode(payloadB64).toString("utf-8"));
-  if (header.alg !== "RS256" || !header.kid) {
-    throw new Error("Invalid token algorithm or key ID");
-  }
-  const projectId = getFirebaseProjectId();
   const nowSec = Math.floor(Date.now() / 1e3);
-  if (payload.aud !== projectId) {
-    throw new Error("Token audience mismatch");
+  if (!payload.uid || typeof payload.exp !== "number" || payload.exp <= nowSec) {
+    throw new Error("Session expired. Please sign in again.");
   }
-  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
-    throw new Error("Token issuer mismatch");
-  }
-  if (!payload.sub || typeof payload.sub !== "string" || payload.sub.length > 128) {
-    throw new Error("Invalid token subject");
-  }
-  if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
-    throw new Error("Authentication token expired");
-  }
-  if (typeof payload.iat !== "number" || payload.iat > nowSec + 300) {
-    throw new Error("Invalid token issued-at time");
-  }
-  const certs = await getPublicCerts();
-  const certPem = certs[header.kid];
-  if (!certPem) {
-    throw new Error("Signing certificate not found for token");
-  }
-  const verifier = crypto.createVerify("RSA-SHA256");
-  verifier.update(`${headerB64}.${payloadB64}`);
-  verifier.end();
-  const signatureValid = verifier.verify(certPem, base64UrlDecode(signatureB64));
-  if (!signatureValid) {
-    throw new Error("Invalid token signature");
+  const store = getStore();
+  const stored = store.users[payload.uid];
+  if (!stored) {
+    throw new Error("Account not found. Please sign in again.");
   }
   return {
-    uid: payload.sub,
-    email: payload.email ?? null,
-    emailVerified: Boolean(payload.email_verified),
-    name: payload.name ?? null
+    uid: stored.uid,
+    mobileNumber: stored.mobileNumber,
+    fullName: stored.fullName,
+    isAdmin: isAdminMobile(stored.mobileNumber),
+    iat: payload.iat,
+    exp: payload.exp
   };
 }
-async function requireAuth(req, res, next) {
+function requireAuth(req, res, next) {
   const header = req.headers.authorization || "";
   if (!header.startsWith("Bearer ")) {
-    res.status(401).json({ error: "Authentication required. Please sign in and retry." });
+    res.status(401).json({ error: "Please sign in with your mobile number to continue." });
     return;
   }
   const token = header.slice("Bearer ".length).trim();
   if (!token) {
-    res.status(401).json({ error: "Missing authentication token." });
+    res.status(401).json({ error: "Missing session token." });
     return;
   }
   try {
-    req.authUser = await verifyFirebaseIdToken(token);
+    req.authUser = verifySessionToken(token);
     next();
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Invalid authentication token";
-    res.status(401).json({ error: `Session verification failed: ${message}` });
+    const message = err instanceof Error ? err.message : "Invalid session token";
+    res.status(401).json({ error: message });
   }
 }
 
@@ -1037,10 +1101,29 @@ var app = express();
 var PORT = Number(process.env.PORT) || 3e3;
 app.set("trust proxy", 1);
 app.use(express.json({ limit: "10mb" }));
-app.use((_req, res, next) => {
-  res.setHeader("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
-  next();
-});
+var loginAttempts = /* @__PURE__ */ new Map();
+function checkLoginThrottle(key) {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry) return null;
+  if (entry.lockedUntil > now) {
+    const secs = Math.ceil((entry.lockedUntil - now) / 1e3);
+    return `Too many failed attempts. Please wait ${secs}s before trying again.`;
+  }
+  if (entry.lockedUntil && entry.lockedUntil <= now) {
+    loginAttempts.delete(key);
+  }
+  return null;
+}
+function recordLoginFailure(key) {
+  const entry = loginAttempts.get(key) || { count: 0, lockedUntil: 0 };
+  entry.count += 1;
+  if (entry.count >= 5) {
+    entry.lockedUntil = Date.now() + 60 * 1e3;
+    entry.count = 0;
+  }
+  loginAttempts.set(key, entry);
+}
 var ALLOWED_EXTENSIONS = /* @__PURE__ */ new Set([".pdf", ".docx", ".txt", ".jpg", ".jpeg", ".png"]);
 var ALLOWED_MIMES = /* @__PURE__ */ new Set([
   "application/pdf",
@@ -1049,7 +1132,6 @@ var ALLOWED_MIMES = /* @__PURE__ */ new Set([
   "image/jpeg",
   "image/png",
   "application/octet-stream"
-  // fallback when browser omits mime for valid extension
 ]);
 var upload = multer({
   storage: multer.memoryStorage(),
@@ -1094,6 +1176,605 @@ app.get("/api/health", (_req, res) => {
     smsOtpConfigured: false,
     emailReminderDeliveryConfigured: false
   });
+});
+app.post("/api/auth/register", (req, res) => {
+  const schema = z.object({
+    fullName: z.string().trim().min(2).max(120),
+    mobileNumber: z.string().trim().min(10).max(20),
+    pin: z.string().min(4).max(32),
+    email: z.string().trim().max(200).optional().default(""),
+    preferredLanguage: z.enum(["en", "te", "hi"]).default("en")
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: "Please fill all required fields accurately (Full Name, valid Indian mobile number, and PIN of at least 4 characters)."
+    });
+    return;
+  }
+  if (!/^[a-zA-Z\u0900-\u097F\u0C00-\u0C7F .'-]+$/.test(parsed.data.fullName)) {
+    res.status(400).json({
+      error: "Name should contain letters, spaces, dots, hyphens, or apostrophes only."
+    });
+    return;
+  }
+  const normalized = normalizeMobile(parsed.data.mobileNumber);
+  if (!normalized) {
+    res.status(400).json({
+      error: "Enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9."
+    });
+    return;
+  }
+  if (parsed.data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.data.email)) {
+    res.status(400).json({ error: "Please enter a valid email address or leave it blank." });
+    return;
+  }
+  const store = getStore();
+  const existing = Object.values(store.users).find((u) => u.mobileNumber === normalized);
+  if (existing) {
+    res.status(409).json({
+      error: "An account with this mobile number already exists. Please switch to Login."
+    });
+    return;
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const uid = makeId("usr");
+  const { salt, hash } = hashPin(parsed.data.pin);
+  const newUser = {
+    uid,
+    fullName: parsed.data.fullName,
+    mobileNumber: normalized,
+    email: parsed.data.email || "",
+    preferredLanguage: parsed.data.preferredLanguage,
+    pinSalt: salt,
+    pinHash: hash,
+    createdAt: now,
+    updatedAt: now
+  };
+  store.users[uid] = newUser;
+  saveStore();
+  const token = signSessionToken(newUser);
+  res.status(201).json({
+    token,
+    user: toPublicUser(newUser),
+    isAdmin: isAdminMobile(newUser.mobileNumber)
+  });
+});
+app.post("/api/auth/login", (req, res) => {
+  const schema = z.object({
+    mobileNumber: z.string().trim().min(10).max(20),
+    pin: z.string().min(4).max(32)
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Enter your valid Indian mobile number and personal PIN." });
+    return;
+  }
+  const normalized = normalizeMobile(parsed.data.mobileNumber);
+  if (!normalized) {
+    res.status(400).json({
+      error: "Enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9."
+    });
+    return;
+  }
+  const throttleKey = `${req.ip || "ip"}:${normalized}`;
+  const throttled = checkLoginThrottle(throttleKey);
+  if (throttled) {
+    res.status(429).json({ error: throttled });
+    return;
+  }
+  const store = getStore();
+  const user = Object.values(store.users).find((u) => u.mobileNumber === normalized);
+  if (!user || !verifyPin(parsed.data.pin, user.pinSalt, user.pinHash)) {
+    recordLoginFailure(throttleKey);
+    res.status(401).json({
+      error: "Incorrect mobile number or PIN. New here? Switch to Create Account."
+    });
+    return;
+  }
+  loginAttempts.delete(throttleKey);
+  const token = signSessionToken(user);
+  res.json({
+    token,
+    user: toPublicUser(user),
+    isAdmin: isAdminMobile(user.mobileNumber)
+  });
+});
+app.get("/api/auth/me", requireAuth, (req, res) => {
+  const store = getStore();
+  const user = store.users[req.authUser.uid];
+  if (!user) {
+    res.status(404).json({ error: "Account not found." });
+    return;
+  }
+  res.json({
+    user: toPublicUser(user),
+    isAdmin: isAdminMobile(user.mobileNumber)
+  });
+});
+app.put("/api/auth/profile", requireAuth, (req, res) => {
+  const schema = z.object({
+    fullName: z.string().trim().min(2).max(120),
+    mobileNumber: z.string().trim().min(10).max(20),
+    email: z.string().trim().max(200).optional().default(""),
+    preferredLanguage: z.enum(["en", "te", "hi"]).default("en")
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid profile details." });
+    return;
+  }
+  const normalized = normalizeMobile(parsed.data.mobileNumber);
+  if (!normalized) {
+    res.status(400).json({ error: "Invalid Indian mobile number format." });
+    return;
+  }
+  if (parsed.data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.data.email)) {
+    res.status(400).json({ error: "Invalid email address format." });
+    return;
+  }
+  const store = getStore();
+  const uid = req.authUser.uid;
+  const user = store.users[uid];
+  if (!user) {
+    res.status(404).json({ error: "Account not found." });
+    return;
+  }
+  const conflict = Object.values(store.users).find(
+    (u) => u.uid !== uid && u.mobileNumber === normalized
+  );
+  if (conflict) {
+    res.status(409).json({ error: "That mobile number is already used by another account." });
+    return;
+  }
+  user.fullName = parsed.data.fullName;
+  user.mobileNumber = normalized;
+  user.email = parsed.data.email || "";
+  user.preferredLanguage = parsed.data.preferredLanguage;
+  user.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveStore();
+  res.json({ user: toPublicUser(user), isAdmin: isAdminMobile(user.mobileNumber) });
+});
+app.get("/api/agreements", requireAuth, (req, res) => {
+  const uid = req.authUser.uid;
+  const store = getStore();
+  const items = Object.values(store.agreements).filter((a) => a.ownerId === uid).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  res.json({ agreements: items });
+});
+app.post("/api/agreements", requireAuth, (req, res) => {
+  const schema = z.object({
+    fileName: z.string().min(1).max(260),
+    fileType: z.string().min(1).max(80),
+    fileSize: z.number().min(0).max(2e7),
+    pageCount: z.number().int().min(0).max(500),
+    extractionMethod: z.enum(["pdf-text", "docx", "txt", "gemini-ocr"]),
+    pages: PagesArraySchema,
+    verification: z.record(z.string(), z.unknown()).optional()
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid agreement payload." });
+    return;
+  }
+  const uid = req.authUser.uid;
+  const id = makeId("agr");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const v = parsed.data.verification;
+  const store = getStore();
+  const agreement = {
+    id,
+    ownerId: uid,
+    fileName: parsed.data.fileName,
+    fileType: parsed.data.fileType,
+    fileSize: parsed.data.fileSize,
+    pageCount: parsed.data.pageCount,
+    extractionMethod: parsed.data.extractionMethod,
+    verificationStatus: v?.status || "PENDING",
+    analysisStatus: "NOT_STARTED",
+    documentType: v?.documentType ? String(v.documentType).slice(0, 160) : void 0,
+    agreementTitle: v?.agreementTitle ? String(v.agreementTitle).slice(0, 260) : void 0,
+    verificationSummary: v?.reason ? String(v.reason).slice(0, 2e3) : void 0,
+    verificationDetails: parsed.data.verification,
+    createdAt: now,
+    updatedAt: now
+  };
+  store.agreements[id] = agreement;
+  store.pages[id] = parsed.data.pages;
+  saveStore();
+  res.status(201).json({ id, agreement });
+});
+app.get("/api/agreements/:id", requireAuth, (req, res) => {
+  const store = getStore();
+  const agr = store.agreements[req.params.id];
+  if (!agr || agr.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Agreement not found." });
+    return;
+  }
+  res.json({ agreement: agr });
+});
+app.patch("/api/agreements/:id", requireAuth, (req, res) => {
+  const store = getStore();
+  const agr = store.agreements[req.params.id];
+  if (!agr || agr.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Agreement not found." });
+    return;
+  }
+  const schema = z.object({
+    analysisStatus: z.enum(["NOT_STARTED", "PROCESSING", "COMPLETED", "FAILED"]).optional(),
+    expiryDate: z.string().max(40).optional(),
+    verificationStatus: z.enum(["GREEN", "YELLOW", "RED", "PENDING"]).optional(),
+    documentType: z.string().max(160).optional(),
+    agreementTitle: z.string().max(260).optional(),
+    verificationSummary: z.string().max(2e3).optional(),
+    verificationDetails: z.record(z.string(), z.unknown()).optional()
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid agreement update payload." });
+    return;
+  }
+  Object.assign(agr, parsed.data, { updatedAt: (/* @__PURE__ */ new Date()).toISOString() });
+  saveStore();
+  res.json({ agreement: agr });
+});
+app.delete("/api/agreements/:id", requireAuth, (req, res) => {
+  const store = getStore();
+  const id = req.params.id;
+  const agr = store.agreements[id];
+  if (!agr || agr.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Agreement not found." });
+    return;
+  }
+  delete store.agreements[id];
+  delete store.pages[id];
+  delete store.analyses[id];
+  for (const [dlId, dl] of Object.entries(store.deadlines)) {
+    if (dl.ownerId === req.authUser.uid && dl.agreementId === id) {
+      delete store.deadlines[dlId];
+    }
+  }
+  saveStore();
+  res.json({ ok: true });
+});
+app.get("/api/agreements/:id/pages", requireAuth, (req, res) => {
+  const store = getStore();
+  const agr = store.agreements[req.params.id];
+  if (!agr || agr.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Agreement not found." });
+    return;
+  }
+  res.json({ pages: store.pages[req.params.id] || [] });
+});
+app.get("/api/agreements/:id/analysis", requireAuth, (req, res) => {
+  const store = getStore();
+  const agr = store.agreements[req.params.id];
+  if (!agr || agr.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Agreement not found." });
+    return;
+  }
+  res.json({ analysis: store.analyses[req.params.id] || null });
+});
+app.put("/api/agreements/:id/analysis", requireAuth, (req, res) => {
+  const store = getStore();
+  const id = req.params.id;
+  const agr = store.agreements[id];
+  if (!agr || agr.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Agreement not found." });
+    return;
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const existing = store.analyses[id];
+  const body = req.body;
+  store.analyses[id] = {
+    ownerId: req.authUser.uid,
+    agreementId: id,
+    overview: String(body.overview || "").slice(0, 8e3),
+    parties: Array.isArray(body.parties) ? body.parties.slice(0, 40) : [],
+    importantDates: Array.isArray(body.importantDates) ? body.importantDates.slice(0, 60) : [],
+    sections: body.sections && typeof body.sections === "object" ? body.sections : {},
+    clauses: Array.isArray(body.clauses) ? body.clauses.slice(0, 80) : [],
+    blindSpots: Array.isArray(body.blindSpots) ? body.blindSpots.slice(0, 60) : [],
+    negotiationQuestions: Array.isArray(body.negotiationQuestions) ? body.negotiationQuestions.slice(0, 60) : [],
+    limitations: String(body.limitations || "").slice(0, 3e3),
+    createdAt: existing?.createdAt || now,
+    updatedAt: now
+  };
+  saveStore();
+  res.json({ analysis: store.analyses[id] });
+});
+app.get("/api/conversations", requireAuth, (req, res) => {
+  const uid = req.authUser.uid;
+  const store = getStore();
+  const items = Object.values(store.conversations).filter((c) => c.ownerId === uid).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  res.json({ conversations: items });
+});
+app.post("/api/conversations", requireAuth, (req, res) => {
+  const schema = z.object({
+    agreementId: z.string().min(1).max(128),
+    agreementTitle: z.string().min(1).max(260),
+    title: z.string().max(180).optional()
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid conversation request." });
+    return;
+  }
+  const store = getStore();
+  const agr = store.agreements[parsed.data.agreementId];
+  if (!agr || agr.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Agreement not found." });
+    return;
+  }
+  const id = makeId("conv");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const conv = {
+    id,
+    ownerId: req.authUser.uid,
+    agreementId: parsed.data.agreementId,
+    agreementTitle: parsed.data.agreementTitle,
+    title: parsed.data.title || `Questions about ${parsed.data.agreementTitle}`.slice(0, 180),
+    messageCount: 0,
+    lastPreview: "Started new conversation",
+    createdAt: now,
+    updatedAt: now
+  };
+  store.conversations[id] = conv;
+  store.messages[id] = [];
+  saveStore();
+  res.status(201).json({ id, conversation: conv });
+});
+app.delete("/api/conversations/:id", requireAuth, (req, res) => {
+  const store = getStore();
+  const id = req.params.id;
+  const conv = store.conversations[id];
+  if (!conv || conv.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Conversation not found." });
+    return;
+  }
+  delete store.conversations[id];
+  delete store.messages[id];
+  saveStore();
+  res.json({ ok: true });
+});
+app.get("/api/conversations/:id/messages", requireAuth, (req, res) => {
+  const store = getStore();
+  const conv = store.conversations[req.params.id];
+  if (!conv || conv.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Conversation not found." });
+    return;
+  }
+  res.json({ messages: store.messages[req.params.id] || [] });
+});
+app.post("/api/conversations/:id/messages", requireAuth, (req, res) => {
+  const store = getStore();
+  const id = req.params.id;
+  const conv = store.conversations[id];
+  if (!conv || conv.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Conversation not found." });
+    return;
+  }
+  const schema = z.object({
+    role: z.enum(["user", "assistant"]),
+    content: z.string().min(1).max(2e4),
+    citations: z.array(z.unknown()).max(20).optional(),
+    noEvidenceFound: z.boolean().optional(),
+    titleUpdate: z.string().max(180).optional()
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid message payload." });
+    return;
+  }
+  const msgId = makeId("msg");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const msg = {
+    id: msgId,
+    ownerId: req.authUser.uid,
+    role: parsed.data.role,
+    content: parsed.data.content,
+    ...parsed.data.citations ? { citations: parsed.data.citations } : {},
+    ...typeof parsed.data.noEvidenceFound === "boolean" ? { noEvidenceFound: parsed.data.noEvidenceFound } : {},
+    createdAt: now
+  };
+  if (!store.messages[id]) store.messages[id] = [];
+  store.messages[id].push(msg);
+  conv.messageCount = store.messages[id].length;
+  conv.lastPreview = parsed.data.content.replace(/\s+/g, " ").slice(0, 220);
+  if (parsed.data.titleUpdate) conv.title = parsed.data.titleUpdate;
+  conv.updatedAt = now;
+  saveStore();
+  res.status(201).json({ id: msgId, message: msg });
+});
+app.delete("/api/conversations/:id/messages", requireAuth, (req, res) => {
+  const store = getStore();
+  const id = req.params.id;
+  const conv = store.conversations[id];
+  if (!conv || conv.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Conversation not found." });
+    return;
+  }
+  store.messages[id] = [];
+  conv.messageCount = 0;
+  conv.lastPreview = "Conversation cleared";
+  conv.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveStore();
+  res.json({ ok: true });
+});
+app.get("/api/deadlines", requireAuth, (req, res) => {
+  const uid = req.authUser.uid;
+  const store = getStore();
+  const items = Object.values(store.deadlines).filter((d) => d.ownerId === uid);
+  res.json({ deadlines: items });
+});
+app.post("/api/deadlines", requireAuth, (req, res) => {
+  const schema = z.object({
+    agreementId: z.string().min(1).max(128),
+    agreementTitle: z.string().min(1).max(260),
+    title: z.string().min(1).max(200),
+    date: z.string().min(4).max(40),
+    category: z.enum(["start", "end", "renewal", "payment", "notice", "custom"]),
+    description: z.string().max(1e3).optional().default(""),
+    sourceRef: z.string().max(300).optional().default(""),
+    reminderEnabled: z.boolean().default(true),
+    reminderDaysBefore: z.number().min(0).max(365).default(7),
+    reminderNote: z.string().max(300).optional().default("")
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid deadline details." });
+    return;
+  }
+  const store = getStore();
+  const agr = store.agreements[parsed.data.agreementId];
+  if (!agr || agr.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Linked agreement not found." });
+    return;
+  }
+  const id = makeId("dl");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const dl = {
+    id,
+    ownerId: req.authUser.uid,
+    agreementId: parsed.data.agreementId,
+    agreementTitle: parsed.data.agreementTitle,
+    title: parsed.data.title,
+    date: parsed.data.date,
+    category: parsed.data.category,
+    description: parsed.data.description,
+    sourceRef: parsed.data.sourceRef,
+    reminderEnabled: parsed.data.reminderEnabled,
+    reminderDaysBefore: Math.round(parsed.data.reminderDaysBefore),
+    reminderNote: parsed.data.reminderNote,
+    createdAt: now,
+    updatedAt: now
+  };
+  store.deadlines[id] = dl;
+  saveStore();
+  res.status(201).json({ id, deadline: dl });
+});
+app.patch("/api/deadlines/:id", requireAuth, (req, res) => {
+  const store = getStore();
+  const dl = store.deadlines[req.params.id];
+  if (!dl || dl.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Deadline not found." });
+    return;
+  }
+  const schema = z.object({
+    title: z.string().min(1).max(200).optional(),
+    date: z.string().min(4).max(40).optional(),
+    category: z.enum(["start", "end", "renewal", "payment", "notice", "custom"]).optional(),
+    description: z.string().max(1e3).optional(),
+    reminderEnabled: z.boolean().optional(),
+    reminderDaysBefore: z.number().min(0).max(365).optional(),
+    reminderNote: z.string().max(300).optional()
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid deadline update." });
+    return;
+  }
+  Object.assign(dl, parsed.data, { updatedAt: (/* @__PURE__ */ new Date()).toISOString() });
+  saveStore();
+  res.json({ deadline: dl });
+});
+app.delete("/api/deadlines/:id", requireAuth, (req, res) => {
+  const store = getStore();
+  const dl = store.deadlines[req.params.id];
+  if (!dl || dl.ownerId !== req.authUser.uid) {
+    res.status(404).json({ error: "Deadline not found." });
+    return;
+  }
+  delete store.deadlines[req.params.id];
+  saveStore();
+  res.json({ ok: true });
+});
+app.get("/api/feedback", requireAuth, (req, res) => {
+  const uid = req.authUser.uid;
+  const store = getStore();
+  const items = Object.values(store.feedback).filter((f) => f.ownerId === uid).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  res.json({ feedback: items });
+});
+app.post("/api/feedback", requireAuth, (req, res) => {
+  const schema = z.object({
+    userName: z.string().min(1).max(120),
+    userEmail: z.string().max(200).optional(),
+    agreementId: z.string().max(128).optional(),
+    agreementTitle: z.string().max(260).optional(),
+    context: z.enum(["analysis", "chat", "eli15", "simulator", "negotiation", "general"]),
+    rating: z.number().min(1).max(5),
+    helpful: z.boolean(),
+    reportedIncorrect: z.boolean(),
+    comment: z.string().max(2e3).optional().default("")
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid feedback submission." });
+    return;
+  }
+  const id = makeId("fb");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const store = getStore();
+  const fb = {
+    id,
+    ownerId: req.authUser.uid,
+    userName: parsed.data.userName,
+    userEmail: parsed.data.userEmail,
+    agreementId: parsed.data.agreementId,
+    agreementTitle: parsed.data.agreementTitle,
+    context: parsed.data.context,
+    rating: Math.round(parsed.data.rating),
+    helpful: parsed.data.helpful,
+    reportedIncorrect: parsed.data.reportedIncorrect,
+    comment: parsed.data.comment,
+    status: "new",
+    createdAt: now
+  };
+  store.feedback[id] = fb;
+  saveStore();
+  res.status(201).json({ id, feedback: fb });
+});
+app.delete("/api/feedback/:id", requireAuth, (req, res) => {
+  const store = getStore();
+  const fb = store.feedback[req.params.id];
+  if (!fb || fb.ownerId !== req.authUser.uid && !req.authUser.isAdmin) {
+    res.status(404).json({ error: "Feedback entry not found." });
+    return;
+  }
+  delete store.feedback[req.params.id];
+  saveStore();
+  res.json({ ok: true });
+});
+app.get("/api/admin/feedback", requireAuth, (req, res) => {
+  if (!req.authUser.isAdmin) {
+    res.status(403).json({ error: "Administrator access required." });
+    return;
+  }
+  const store = getStore();
+  const items = Object.values(store.feedback).sort(
+    (a, b) => b.createdAt.localeCompare(a.createdAt)
+  );
+  res.json({ feedback: items });
+});
+app.patch("/api/admin/feedback/:id", requireAuth, (req, res) => {
+  if (!req.authUser.isAdmin) {
+    res.status(403).json({ error: "Administrator access required." });
+    return;
+  }
+  const store = getStore();
+  const fb = store.feedback[req.params.id];
+  if (!fb) {
+    res.status(404).json({ error: "Feedback entry not found." });
+    return;
+  }
+  const schema = z.object({ status: z.enum(["new", "reviewed", "resolved"]) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid status value." });
+    return;
+  }
+  fb.status = parsed.data.status;
+  saveStore();
+  res.json({ feedback: fb });
 });
 app.post("/api/documents/extract", requireAuth, (req, res) => {
   upload.single("file")(req, res, async (uploadErr) => {

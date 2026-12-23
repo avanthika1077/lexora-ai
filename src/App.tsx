@@ -1,17 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { getRedirectResult, onAuthStateChanged, signOut, type User } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
-import { Loader2, Upload } from 'lucide-react';
-import {
-  ADMIN_EMAIL,
-  auth,
-  db,
-  ensureAuthPersistence,
-  formatFirebaseAuthError,
-} from './lib/firebase';
+import { Upload } from 'lucide-react';
 import { fetchHealth } from './lib/api';
+import { clearSessionToken, setSessionToken } from './lib/session';
 import {
-  getUserProfile,
   listUserAgreements,
   listUserConversations,
   listUserDeadlines,
@@ -52,24 +43,8 @@ const ROUTE_TITLES: Record<AppRoute, string> = {
   profile: 'Profile',
 };
 
-function extractErrorMessage(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed?.error) return String(parsed.error);
-  } catch {
-    // Plain error
-  }
-  return raw;
-}
-
 function LegalEaseApp() {
-  const [authReady, setAuthReady] = useState(false);
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
-  const [profileLoading, setProfileLoading] = useState(false);
-  const [profileError, setProfileError] = useState('');
-  const [redirectAuthError, setRedirectAuthError] = useState('');
   const [isAdmin, setIsAdmin] = useState(false);
 
   const [route, setRoute] = useState<AppRoute>('dashboard');
@@ -110,105 +85,37 @@ function LegalEaseApp() {
       .catch(() => setGeminiConfigured(null));
   }, []);
 
-  const loadUserContext = useCallback(async (user: User) => {
-    setProfileLoading(true);
-    setProfileError('');
-    try {
-      const profile = await getUserProfile(user.uid);
-      setUserProfile(profile);
-
-      // Check admin status
-      let adminFlag = Boolean(user.emailVerified && user.email === ADMIN_EMAIL);
-      if (!adminFlag) {
-        try {
-          const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-          adminFlag = adminSnap.exists();
-        } catch {
-          adminFlag = false;
-        }
+  const refreshAllData = useCallback(
+    async (explicitUid?: string) => {
+      const uid = typeof explicitUid === 'string' && explicitUid ? explicitUid : userProfile?.uid;
+      if (!uid) return;
+      setDataLoading(true);
+      try {
+        const [agr, conv, dl, fb] = await Promise.all([
+          listUserAgreements(uid),
+          listUserConversations(uid),
+          listUserDeadlines(uid),
+          listUserFeedback(uid),
+        ]);
+        setAgreements(agr);
+        setConversations(conv);
+        setDeadlines(dl);
+        setFeedbackList(fb);
+      } catch (err) {
+        notify(
+          'error',
+          'Could not sync workspace data',
+          err instanceof Error ? err.message : 'Please check your connection.',
+        );
+      } finally {
+        setDataLoading(false);
       }
-      setIsAdmin(adminFlag);
-    } catch (err) {
-      const msg = extractErrorMessage(err);
-      console.error('Failed loading user profile:', msg);
-      setProfileError(msg);
-      setUserProfile(null);
-    } finally {
-      setProfileLoading(false);
-      setAuthReady(true);
-    }
-  }, []);
-
-  // Auth listener + persistence + redirect result handling
-  useEffect(() => {
-    let active = true;
-    ensureAuthPersistence().catch(() => {});
-
-    getRedirectResult(auth)
-      .then((res) => {
-        if (active && res?.user) {
-          setRedirectAuthError('');
-          notify('success', 'Signed in securely', 'Welcome to LegalEase AI.');
-        }
-      })
-      .catch((err) => {
-        if (!active) return;
-        const formatted = formatFirebaseAuthError(err);
-        if (formatted.code) {
-          setRedirectAuthError(formatted.message);
-        }
-      });
-
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      if (!active) return;
-      setFirebaseUser(user);
-      if (!user) {
-        setUserProfile(null);
-        setProfileError('');
-        setIsAdmin(false);
-        setAgreements([]);
-        setConversations([]);
-        setDeadlines([]);
-        setFeedbackList([]);
-        setAuthReady(true);
-        return;
-      }
-      await loadUserContext(user);
-    });
-    return () => {
-      active = false;
-      unsub();
-    };
-  }, [loadUserContext, notify]);
-
-  const refreshAllData = useCallback(async () => {
-    const uid = auth.currentUser?.uid;
-    if (!uid) return;
-    setDataLoading(true);
-    try {
-      const [agr, conv, dl, fb] = await Promise.all([
-        listUserAgreements(uid),
-        listUserConversations(uid),
-        listUserDeadlines(uid),
-        listUserFeedback(uid),
-      ]);
-      setAgreements(agr);
-      setConversations(conv);
-      setDeadlines(dl);
-      setFeedbackList(fb);
-    } catch (err) {
-      notify(
-        'error',
-        'Could not sync workspace data',
-        err instanceof Error ? err.message : 'Please check your connection.',
-      );
-    } finally {
-      setDataLoading(false);
-    }
-  }, [notify]);
+    },
+    [notify, userProfile?.uid],
+  );
 
   const refreshConversations = useCallback(async () => {
-    const uid = auth.currentUser?.uid;
+    const uid = userProfile?.uid;
     if (!uid) return;
     try {
       const conv = await listUserConversations(uid);
@@ -216,10 +123,10 @@ function LegalEaseApp() {
     } catch {
       // handled silently
     }
-  }, []);
+  }, [userProfile?.uid]);
 
   const refreshFeedback = useCallback(async () => {
-    const uid = auth.currentUser?.uid;
+    const uid = userProfile?.uid;
     if (!uid) return;
     try {
       const fb = await listUserFeedback(uid);
@@ -227,58 +134,46 @@ function LegalEaseApp() {
     } catch {
       // handled silently
     }
-  }, []);
+  }, [userProfile?.uid]);
 
   useEffect(() => {
-    if (authReady && firebaseUser && userProfile) {
-      refreshAllData();
+    if (userProfile?.uid) {
+      refreshAllData(userProfile.uid);
     }
-  }, [authReady, firebaseUser, userProfile, refreshAllData]);
+  }, [userProfile?.uid, refreshAllData]);
 
-  const handleLogout = async () => {
-    await signOut(auth);
+  const handleAuthenticated = (session: {
+    token: string;
+    user: UserProfile;
+    isAdmin: boolean;
+  }) => {
+    setSessionToken(session.token);
+    setUserProfile(session.user);
+    setIsAdmin(session.isAdmin);
     setRoute('dashboard');
+  };
+
+  const handleLogout = () => {
+    clearSessionToken();
+    setUserProfile(null);
+    setIsAdmin(false);
+    setAgreements([]);
+    setConversations([]);
+    setDeadlines([]);
+    setFeedbackList([]);
     setActiveAgreement(null);
-    setProfileError('');
-    setRedirectAuthError('');
+    setChatTargetAgreementId(null);
+    setChatTargetConvId(null);
+    setFeedbackTargetAgreementId(null);
+    setRoute('dashboard');
     notify('info', 'Signed out', 'Your session has ended safely.');
   };
 
-  // Boot loading state
-  if (!authReady || profileLoading) {
-    return (
-      <div className="min-h-screen bg-[#F6F7FB] flex items-center justify-center">
-        <div className="text-center space-y-3">
-          <Loader2 className="w-8 h-8 animate-spin text-[#6250D6] mx-auto" />
-          <p className="text-sm font-medium text-[#0F1D3A]">Loading LegalEase AI...</p>
-        </div>
-      </div>
-    );
-  }
-
-  // Unauthenticated or needs profile registration completion
-  if (!firebaseUser || !userProfile) {
+  // Show phone number login / registration page when signed out
+  if (!userProfile) {
     return (
       <>
-        <AuthScreen
-          pendingGoogleUser={
-            firebaseUser
-              ? {
-                  uid: firebaseUser.uid,
-                  displayName: firebaseUser.displayName || '',
-                  email: firebaseUser.email || '',
-                }
-              : null
-          }
-          initialAuthError={redirectAuthError}
-          profileError={profileError}
-          onRetryProfileLoad={firebaseUser ? () => loadUserContext(firebaseUser) : undefined}
-          onProfileCompleted={(profile) => {
-            setProfileError('');
-            setUserProfile(profile);
-          }}
-          onNotify={notify}
-        />
+        <AuthScreen onAuthenticated={handleAuthenticated} onNotify={notify} />
         <ToastBar
           toasts={toasts}
           onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))}

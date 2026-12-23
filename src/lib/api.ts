@@ -1,4 +1,4 @@
-import { auth } from './firebase';
+import { getSessionToken } from './session';
 import type {
   AgreementAnalysis,
   CitationItem,
@@ -8,19 +8,28 @@ import type {
   LegalDictionaryEntry,
   NegotiationQuestionItem,
   SimulationResult,
+  UserProfile,
   VerificationDetails,
 } from './types';
 
-async function getAuthHeader(): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('Please sign in to continue.');
+function getAuthHeader(): Record<string, string> {
+  const token = getSessionToken();
+  if (!token) {
+    throw new Error('Please sign in with your mobile number to continue.');
   }
-  const token = await user.getIdToken();
   return { Authorization: `Bearer ${token}` };
 }
 
-async function parseResponse<T>(res: Response): Promise<T> {
+export async function apiRequest<T>(
+  url: string,
+  options: RequestInit = {},
+  authenticated = true,
+): Promise<T> {
+  const headers: Record<string, string> = {
+    ...(authenticated ? getAuthHeader() : {}),
+    ...((options.headers as Record<string, string>) || {}),
+  };
+  const res = await fetch(url, { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const errMsg = (data as { error?: string })?.error || `Request failed (${res.status})`;
@@ -30,25 +39,65 @@ async function parseResponse<T>(res: Response): Promise<T> {
 }
 
 export async function fetchHealth() {
-  const res = await fetch('/api/health');
-  return parseResponse<{
+  return apiRequest<{
     ok: boolean;
     geminiConfigured: boolean;
     smsOtpConfigured: boolean;
     emailReminderDeliveryConfigured: boolean;
-  }>(res);
+  }>('/api/health', {}, false);
 }
 
+// ── AUTH API ─────────────────────────────────────────────────
+
+export async function registerWithMobile(payload: {
+  fullName: string;
+  mobileNumber: string;
+  pin: string;
+  email?: string;
+  preferredLanguage: LanguageCode;
+}) {
+  return apiRequest<{ token: string; user: UserProfile; isAdmin: boolean }>(
+    '/api/auth/register',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    false,
+  );
+}
+
+export async function loginWithMobile(payload: { mobileNumber: string; pin: string }) {
+  return apiRequest<{ token: string; user: UserProfile; isAdmin: boolean }>(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    false,
+  );
+}
+
+export async function updateUserProfileApi(payload: {
+  fullName: string;
+  mobileNumber: string;
+  email?: string;
+  preferredLanguage: LanguageCode;
+}) {
+  return apiRequest<{ user: UserProfile; isAdmin: boolean }>('/api/auth/profile', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+// ── DOCUMENT AI API ──────────────────────────────────────────
+
 export async function extractUploadedDocument(file: File) {
-  const headers = await getAuthHeader();
   const formData = new FormData();
   formData.append('file', file);
-  const res = await fetch('/api/documents/extract', {
-    method: 'POST',
-    headers,
-    body: formData,
-  });
-  return parseResponse<{
+  return apiRequest<{
     fileName: string;
     fileType: string;
     fileSize: number;
@@ -56,17 +105,18 @@ export async function extractUploadedDocument(file: File) {
     extractionMethod: 'pdf-text' | 'docx' | 'txt' | 'gemini-ocr';
     notes: string | null;
     pages: ExtractedPage[];
-  }>(res);
+  }>('/api/documents/extract', {
+    method: 'POST',
+    body: formData,
+  });
 }
 
 export async function verifyDocumentWithAI(fileName: string, pages: ExtractedPage[]) {
-  const headers = await getAuthHeader();
-  const res = await fetch('/api/documents/verify', {
+  return apiRequest<VerificationDetails>('/api/documents/verify', {
     method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ fileName, pages }),
   });
-  return parseResponse<VerificationDetails>(res);
 }
 
 export async function analyzeDocumentWithAI(
@@ -74,13 +124,11 @@ export async function analyzeDocumentWithAI(
   extractionMethod: string,
   pages: ExtractedPage[],
 ) {
-  const headers = await getAuthHeader();
-  const res = await fetch('/api/documents/analyze', {
+  return apiRequest<Omit<AgreementAnalysis, 'ownerId' | 'agreementId'>>('/api/documents/analyze', {
     method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ fileName, extractionMethod, pages }),
   });
-  return parseResponse<Omit<AgreementAnalysis, 'ownerId' | 'agreementId'>>(res);
 }
 
 export async function fetchEli15(
@@ -88,36 +136,30 @@ export async function fetchEli15(
   language: LanguageCode,
   clauseTitle?: string,
 ) {
-  const headers = await getAuthHeader();
-  const res = await fetch('/api/documents/eli15', {
+  return apiRequest<Eli15Result>('/api/documents/eli15', {
     method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ clauseText, language, clauseTitle }),
   });
-  return parseResponse<Eli15Result>(res);
 }
 
 export async function runWhatIfWithAI(scenario: string, pages: ExtractedPage[]) {
-  const headers = await getAuthHeader();
-  const res = await fetch('/api/documents/simulate', {
+  return apiRequest<SimulationResult>('/api/documents/simulate', {
     method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ scenario, pages }),
   });
-  return parseResponse<SimulationResult>(res);
 }
 
 export async function fetchNegotiationQuestions(pages: ExtractedPage[], focusArea?: string) {
-  const headers = await getAuthHeader();
-  const res = await fetch('/api/documents/negotiate', {
-    method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pages, focusArea }),
-  });
-  return parseResponse<{
+  return apiRequest<{
     questions: NegotiationQuestionItem[];
     clarificationPoints: string[];
-  }>(res);
+  }>('/api/documents/negotiate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pages, focusArea }),
+  });
 }
 
 export async function askAgreementChat(
@@ -125,25 +167,21 @@ export async function askAgreementChat(
   pages: ExtractedPage[],
   history: { role: 'user' | 'assistant'; content: string }[],
 ) {
-  const headers = await getAuthHeader();
-  const res = await fetch('/api/documents/chat', {
-    method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question, pages, history }),
-  });
-  return parseResponse<{
+  return apiRequest<{
     answer: string;
     noEvidenceFound: boolean;
     citations: CitationItem[];
-  }>(res);
+  }>('/api/documents/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question, pages, history }),
+  });
 }
 
 export async function lookupTermWithAI(term: string) {
-  const headers = await getAuthHeader();
-  const res = await fetch('/api/dictionary/lookup', {
+  return apiRequest<LegalDictionaryEntry>('/api/dictionary/lookup', {
     method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ term }),
   });
-  return parseResponse<LegalDictionaryEntry>(res);
 }

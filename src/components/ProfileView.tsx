@@ -183,9 +183,9 @@ export function ProfileView({
           <p className="font-semibold text-[#0F1D3A]">Privacy &amp; Responsible AI Safeguards</p>
           <p>
             Every agreement, extracted page, chat thread, and deadline is isolated to your
-            authenticated user ID in Firestore. Original files are processed in memory and never
-            stored publicly or used to train models. You can permanently delete any agreement from My
-            Agreements at any time.
+            authenticated account. Original files are processed in memory and never stored publicly
+            or used to train models. You can permanently delete any agreement from My Agreements at
+            any time.
           </p>
         </div>
       </div>
