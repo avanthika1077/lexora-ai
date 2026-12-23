@@ -1,0 +1,6 @@
+{
+  "name": "LegalEase AI",
+  "description": "Understand Every Agreement. Protect Your Decisions. An intelligent legal document verification, analysis, citation-backed chat, and deadline tracking platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
