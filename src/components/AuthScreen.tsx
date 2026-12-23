@@ -1,7 +1,22 @@
-import { useState, type FormEvent } from 'react';
-import { ShieldCheck, ArrowRight, Loader2, LogOut, CheckCircle2, Info } from 'lucide-react';
-import { signInWithPopup, signOut } from 'firebase/auth';
-import { auth, googleProvider } from '../lib/firebase';
+import { useEffect, useState, type FormEvent } from 'react';
+import {
+  ShieldCheck,
+  ArrowRight,
+  Loader2,
+  LogOut,
+  CheckCircle2,
+  Info,
+  RotateCcw,
+  ExternalLink,
+} from 'lucide-react';
+import { signInWithPopup, signInWithRedirect, signOut } from 'firebase/auth';
+import {
+  auth,
+  ensureAuthPersistence,
+  formatFirebaseAuthError,
+  googleProvider,
+  isRunningInIframe,
+} from '../lib/firebase';
 import {
   normalizeIndianMobile,
   validateFullName,
@@ -14,14 +29,27 @@ import type { LanguageCode, UserProfile } from '../lib/types';
 interface AuthScreenProps {
   /** Non-null when Google user is authenticated but needs to finish profile registration */
   pendingGoogleUser: { uid: string; displayName: string; email: string } | null;
+  initialAuthError?: string;
+  profileError?: string;
+  onRetryProfileLoad?: () => void;
   onProfileCompleted: (profile: UserProfile) => void;
   onNotify: (kind: 'success' | 'warning' | 'error' | 'info', title: string, message?: string) => void;
 }
 
-export function AuthScreen({ pendingGoogleUser, onProfileCompleted, onNotify }: AuthScreenProps) {
+export function AuthScreen({
+  pendingGoogleUser,
+  initialAuthError = '',
+  profileError = '',
+  onRetryProfileLoad,
+  onProfileCompleted,
+  onNotify,
+}: AuthScreenProps) {
   const [signingIn, setSigningIn] = useState(false);
+  const [redirecting, setRedirecting] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [authError, setAuthError] = useState('');
+  const [authError, setAuthError] = useState(initialAuthError);
+  const [showRedirectOption, setShowRedirectOption] = useState(false);
+  const inIframe = isRunningInIframe();
 
   // Registration form fields
   const [fullName, setFullName] = useState(pendingGoogleUser?.displayName || '');
@@ -34,25 +62,53 @@ export function AuthScreen({ pendingGoogleUser, onProfileCompleted, onNotify }: 
     email?: string;
   }>({});
 
+  // Sync Google profile details whenever pendingGoogleUser arrives after sign-in
+  useEffect(() => {
+    if (pendingGoogleUser) {
+      setFullName((prev) => prev || pendingGoogleUser.displayName || '');
+      setEmail((prev) => prev || pendingGoogleUser.email || '');
+      setAuthError('');
+    }
+  }, [pendingGoogleUser]);
+
+  useEffect(() => {
+    if (initialAuthError) setAuthError(initialAuthError);
+  }, [initialAuthError]);
+
   const handleGoogleSignIn = async () => {
     setAuthError('');
     setSigningIn(true);
     try {
+      await ensureAuthPersistence();
       await signInWithPopup(auth, googleProvider);
       onNotify('success', 'Signed in securely', 'Welcome to LegalEase AI.');
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-closed-by-user') {
-        setAuthError('Sign-in window was closed before completing authentication.');
-      } else if (code === 'auth/popup-blocked') {
-        setAuthError('Pop-up was blocked by your browser. Please allow pop-ups for this site and retry.');
-      } else {
-        setAuthError(
-          err instanceof Error ? err.message : 'Unable to complete Google Sign-In. Please try again.',
-        );
+      const formatted = formatFirebaseAuthError(err);
+      setAuthError(formatted.message);
+      if (formatted.suggestRedirect) {
+        setShowRedirectOption(true);
+      }
+      if (
+        formatted.code !== 'auth/popup-closed-by-user' &&
+        formatted.code !== 'auth/cancelled-popup-request'
+      ) {
+        onNotify('error', 'Sign-in issue', formatted.message);
       }
     } finally {
       setSigningIn(false);
+    }
+  };
+
+  const handleRedirectSignIn = async () => {
+    setAuthError('');
+    setRedirecting(true);
+    try {
+      await ensureAuthPersistence();
+      await signInWithRedirect(auth, googleProvider);
+    } catch (err) {
+      const formatted = formatFirebaseAuthError(err);
+      setAuthError(formatted.message);
+      setRedirecting(false);
     }
   };
 
@@ -83,7 +139,6 @@ export function AuthScreen({ pendingGoogleUser, onProfileCompleted, onNotify }: 
         mobileNumber: normalized,
         email: email.trim() || pendingGoogleUser.email || '',
         preferredLanguage: language,
-        isNew: true,
       });
       onProfileCompleted({
         uid: pendingGoogleUser.uid,
@@ -94,9 +149,16 @@ export function AuthScreen({ pendingGoogleUser, onProfileCompleted, onNotify }: 
       });
       onNotify('success', 'Profile saved', `Welcome aboard, ${fullName.trim()}.`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to save your profile.';
-      setAuthError(msg);
-      onNotify('error', 'Could not save profile', msg);
+      const raw = err instanceof Error ? err.message : 'Failed to save your profile.';
+      let friendly = raw;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed?.error) friendly = String(parsed.error);
+      } catch {
+        // Keep plain string
+      }
+      setAuthError(friendly);
+      onNotify('error', 'Could not save profile', friendly);
     } finally {
       setSaving(false);
     }
@@ -182,7 +244,7 @@ export function AuthScreen({ pendingGoogleUser, onProfileCompleted, onNotify }: 
               <button
                 type="button"
                 onClick={handleGoogleSignIn}
-                disabled={signingIn}
+                disabled={signingIn || redirecting}
                 className="mt-6 w-full flex items-center justify-center gap-3 px-5 py-3 rounded-xl bg-[#0F1D3A] text-white text-sm font-semibold hover:bg-[#18294F] transition-colors disabled:opacity-60 cursor-pointer"
               >
                 {signingIn ? (
@@ -203,6 +265,34 @@ export function AuthScreen({ pendingGoogleUser, onProfileCompleted, onNotify }: 
                 )}
               </button>
 
+              {(!inIframe || showRedirectOption) && (
+                <button
+                  type="button"
+                  onClick={handleRedirectSignIn}
+                  disabled={signingIn || redirecting}
+                  className="mt-2.5 w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-[#0F1D3A] text-xs font-semibold hover:bg-slate-50 transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  {redirecting ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Redirecting to Google...
+                    </>
+                  ) : (
+                    <>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Sign in with Redirect Instead
+                    </>
+                  )}
+                </button>
+              )}
+
+              {inIframe && showRedirectOption && (
+                <p className="mt-2.5 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5 leading-relaxed">
+                  Embedded previews can block Google pop-ups. If redirect does not open inside the
+                  frame, open the app directly in its own browser tab and sign in there.
+                </p>
+              )}
+
               <div className="mt-6 pt-5 border-t border-slate-100 space-y-2.5 text-xs text-slate-600">
                 <div className="flex items-start gap-2.5">
                   <CheckCircle2 className="w-4 h-4 text-[#6250D6] shrink-0 mt-0.5" />
@@ -215,6 +305,40 @@ export function AuthScreen({ pendingGoogleUser, onProfileCompleted, onNotify }: 
                     verified through Google Sign-In instead; we never simulate OTP delivery.
                   </span>
                 </div>
+              </div>
+            </div>
+          ) : profileError ? (
+            <div className="space-y-4">
+              <div>
+                <h2 className="text-xl font-bold text-[#0F1D3A] tracking-tight">
+                  Signed in — couldn&apos;t load your profile
+                </h2>
+                <p className="mt-2 text-sm text-slate-600 leading-relaxed">
+                  Your Google session is active, but reading your saved profile from the database
+                  failed temporarily.
+                </p>
+              </div>
+              <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 leading-relaxed break-words">
+                {profileError}
+              </div>
+              <div className="flex items-center gap-3">
+                {onRetryProfileLoad && (
+                  <button
+                    type="button"
+                    onClick={onRetryProfileLoad}
+                    className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#6250D6] text-white text-sm font-semibold hover:bg-[#4F3EC2] cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    Retry Loading Profile
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => signOut(auth)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Sign Out
+                </button>
               </div>
             </div>
           ) : (

@@ -29,6 +29,12 @@ const PORT = Number(process.env.PORT) || 3000;
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '10mb' }));
 
+// Ensure Firebase Auth popups retain window.opener communication across deployed origins
+app.use((_req, res, next) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  next();
+});
+
 // Allowed file upload configuration (memory storage — original documents are never retained on server disk)
 const ALLOWED_EXTENSIONS = new Set(['.pdf', '.docx', '.txt', '.jpg', '.jpeg', '.png']);
 const ALLOWED_MIMES = new Set([

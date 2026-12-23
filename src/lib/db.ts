@@ -47,12 +47,13 @@ export async function saveUserProfile(params: {
   mobileNumber: string;
   email?: string;
   preferredLanguage: LanguageCode;
-  isNew: boolean;
+  isNew?: boolean;
 }): Promise<void> {
   const path = `users/${params.uid}`;
   try {
     const ref = doc(db, 'users', params.uid);
-    if (params.isNew) {
+    const existing = await getDoc(ref);
+    if (!existing.exists()) {
       await setDoc(ref, {
         uid: params.uid,
         fullName: clampStr(params.fullName.trim(), 120),
